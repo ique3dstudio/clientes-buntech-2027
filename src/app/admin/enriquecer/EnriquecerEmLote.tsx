@@ -10,7 +10,7 @@ import { formatarTelefone } from "@/lib/enriquecimento";
 type Alvo = {
   id: string; nome: string; razao_social: string | null; documento: string | null; site: string | null; email: string | null;
   telefone: string | null; endereco: string | null; cidade: string | null; uf: string | null; localizacao_precisao: string;
-  lat: number | null; lng: number | null; municipio_ibge: string | null;
+  lat: number | null; lng: number | null; municipio_ibge: string | null; cep: string | null;
 };
 type Registro = { id: string; texto: string; tom: "ok" | "aviso" | "erro" };
 
@@ -24,6 +24,10 @@ export function EnriquecerEmLote() {
   const [semChave, setSemChave] = useState(false);
   const [total, setTotal] = useState({ cnpj: 0, site: 0, email: 0, telefone: 0, local: 0 });
   const parar = useRef(false);
+  const webFora = useRef(false); // pesquisa na internet desligada depois de falhas repetidas
+  const falhasSeguidas = useRef(0);
+  const avisosWeb = useRef(0);
+  const [avisoGeral, setAvisoGeral] = useState<string | null>(null);
 
   async function carregarFila() {
     const supabase = createClient();
@@ -40,16 +44,17 @@ export function EnriquecerEmLote() {
     const ids = todos.map((t) => t.id);
     const extra = new Map<string, Pick<Alvo, "site" | "email" | "telefone" | "endereco" | "municipio_ibge">>();
     for (let i = 0; i < ids.length; i += 200) {
-      const { data } = await supabase.from("clientes").select("id, site, email, telefone, endereco, municipio_ibge").in("id", ids.slice(i, i + 200));
+      const { data } = await supabase.from("clientes").select("id, site, email, telefone, endereco, municipio_ibge, cep").in("id", ids.slice(i, i + 200));
       (data ?? []).forEach((d) => extra.set(d.id, d));
     }
-    const completos = todos.map((t) => ({ ...t, ...(extra.get(t.id) ?? { site: null, email: null, telefone: null, endereco: null, municipio_ibge: null }) }));
-    setFila(completos.filter((c) => !c.documento || !c.site || !c.email || !c.telefone || (c.localizacao_precisao === "cidade" && c.endereco)));
+    const completos = todos.map((t) => ({ ...t, ...(extra.get(t.id) ?? { site: null, email: null, telefone: null, endereco: null, municipio_ibge: null, cep: null }) }));
+    setFila(completos.filter((c) => !c.documento || !c.site || !c.email || !c.telefone || (c.localizacao_precisao === "cidade" && (c.endereco || c.cep))));
   }
 
   async function rodar() {
     if (!fila) return;
-    setRodando(true); parar.current = false; setFeitos(0); setLog([]); setSemChave(false);
+    setRodando(true); parar.current = false; setFeitos(0); setLog([]); setSemChave(false); setAvisoGeral(null);
+    webFora.current = false; falhasSeguidas.current = 0; avisosWeb.current = 0;
     const supabase = createClient();
     const adicionar = (r: Registro) => setLog((l) => [r, ...l].slice(0, 200));
 
@@ -58,18 +63,33 @@ export function EnriquecerEmLote() {
       const mudancas: Record<string, unknown> = {};
       const fontes: string[] = [];
       try {
-        // 1) internet + Receita
-        if (!semChave && (!c.documento || !c.site || !c.email || !c.telefone)) {
+        // 1) Receita (quando já tem CNPJ) + internet
+        if (!c.documento || !c.site || !c.email || !c.telefone) {
           const r = await fetch("/api/enriquecer", {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ nome: c.nome, razao_social: c.razao_social ?? "", cidade: c.cidade ?? "", uf: c.uf ?? "", documento: c.documento ?? "" }),
+            body: JSON.stringify({ nome: c.nome, razao_social: c.razao_social ?? "", cidade: c.cidade ?? "", uf: c.uf ?? "", documento: c.documento ?? "", pular_web: webFora.current }),
           });
-          if (r.status === 501) { setSemChave(true); }
-          else if (r.ok) {
+          if (!r.ok) {
+            falhasSeguidas.current++;
+            adicionar({ id: c.id, texto: `${c.nome}: o servidor respondeu ${r.status}${r.status === 401 ? " (entre de novo no app)" : r.status === 403 ? " (seu perfil não pode editar)" : ""}`, tom: "erro" });
+            if (falhasSeguidas.current >= 5) { setAvisoGeral("O lote foi pausado: 5 consultas seguidas falharam. Veja os erros abaixo, corrija e rode de novo."); break; }
+          } else {
             const j = await r.json();
+            if (j.aviso) {
+              avisosWeb.current++;
+              if (avisosWeb.current === 1 || avisosWeb.current % 25 === 0) adicionar({ id: c.id, texto: `Pesquisa na internet: ${j.aviso}`, tom: "aviso" });
+              if (avisosWeb.current >= 3 && !j.sites?.length) { webFora.current = true; setAvisoGeral(`A pesquisa na internet está falhando (${j.aviso}). Seguindo só com a Receita Federal e os endereços; corrija o serviço e rode de novo para completar sites.`); }
+            } else { avisosWeb.current = 0; }
+            falhasSeguidas.current = 0;
+            // cadastro da Receita de quem já tem CNPJ: razão social, e-mail e telefone que faltam
+            if (c.documento && j.receita) {
+              if (!c.razao_social && j.receita.razao_social) { mudancas.razao_social = j.receita.razao_social; fontes.push("razão social (Receita)"); }
+              if (!c.email && j.receita.email) { mudancas.email = String(j.receita.email).toLowerCase(); fontes.push("e-mail do cadastro da Receita"); }
+              if (!c.telefone && j.receita.telefone) { mudancas.telefone = formatarTelefone(j.receita.telefone); fontes.push("telefone do cadastro da Receita"); }
+            }
             if (!c.site && j.sites?.[0]) { mudancas.site = j.sites[0].url; fontes.push("site"); }
-            if (!c.email && j.emails?.[0]) { mudancas.email = j.emails[0]; fontes.push("e-mail"); }
-            if (!c.telefone && j.telefones?.[0]) { mudancas.telefone = formatarTelefone(j.telefones[0]); fontes.push("telefone"); }
+            if (!c.email && !mudancas.email && j.emails?.[0]) { mudancas.email = j.emails[0]; fontes.push("e-mail"); }
+            if (!c.telefone && !mudancas.telefone && j.telefones?.[0]) { mudancas.telefone = formatarTelefone(j.telefones[0]); fontes.push("telefone"); }
             if (!c.documento && j.cnpj && j.cnpj.confianca >= CONFIANCA_MINIMA_CNPJ) {
               mudancas.documento = j.cnpj.numero; fontes.push(`CNPJ ${formatarDocumento(j.cnpj.numero)} (${j.cnpj.razao_social}, situação ${j.cnpj.situacao})`);
               if (!c.razao_social && j.cnpj.razao_social) mudancas.razao_social = j.cnpj.razao_social;
@@ -78,12 +98,35 @@ export function EnriquecerEmLote() {
             }
           }
         }
-        // 2) endereço → posição exata (só aceita se cair perto da cidade já registrada)
-        if (c.localizacao_precisao === "cidade" && c.endereco && c.cidade && c.lat != null && c.lng != null) {
-          const achados = await geocodificar([c.endereco, c.cidade, c.uf, "Brasil"].filter(Boolean).join(", "));
-          const bom = achados.find((a) => distanciaKm(a.lat, a.lng, c.lat!, c.lng!) < 30);
-          if (bom) { mudancas.localizacao = `SRID=4326;POINT(${bom.lng} ${bom.lat})`; mudancas.localizacao_precisao = "exata"; fontes.push("posição pelo endereço"); }
-          await new Promise((res) => setTimeout(res, 1100)); // limite do serviço de endereços: 1 consulta por segundo
+        // 2) posição exata (só aceita se cair perto da cidade já registrada): 1º pelo CEP, 2º pelo endereço
+        if (c.localizacao_precisao === "cidade" && c.cidade && c.lat != null && c.lng != null && (c.cep || c.endereco)) {
+          let bom: { lat: number; lng: number } | null = null;
+          let origem = "";
+          const cep = (c.cep ?? "").replace(/\D/g, "");
+          if (cep.length === 8) {
+            try {
+              const rc = await fetch(`https://brasilapi.com.br/api/cep/v2/${cep}`);
+              if (rc.ok) {
+                const co = ((await rc.json()) as { location?: { coordinates?: { latitude?: string; longitude?: string } } }).location?.coordinates;
+                const lat = Number(co?.latitude), lng = Number(co?.longitude);
+                if (Number.isFinite(lat) && Number.isFinite(lng) && lat && lng && distanciaKm(lat, lng, c.lat, c.lng) < 30) { bom = { lat, lng }; origem = "posição pelo CEP"; }
+              }
+            } catch { /* tenta o endereço */ }
+          }
+          if (!bom && c.endereco) {
+            // tenta o endereço completo e depois só rua + cidade (sem número, bairro ou complemento)
+            const rua = c.endereco.split(",")[0].trim();
+            for (const consulta of [[c.endereco, c.cidade, c.uf, "Brasil"], [rua, c.cidade, c.uf, "Brasil"]]) {
+              try {
+                const achados = await geocodificar(consulta.filter(Boolean).join(", "));
+                const achado = achados.find((a) => distanciaKm(a.lat, a.lng, c.lat!, c.lng!) < 30);
+                if (achado) { bom = achado; origem = "posição pelo endereço"; }
+              } catch { /* serviço de endereços indisponível agora */ }
+              await new Promise((res) => setTimeout(res, 1100)); // limite do serviço de endereços: 1 consulta por segundo
+              if (bom) break;
+            }
+          }
+          if (bom) { mudancas.localizacao = `SRID=4326;POINT(${bom.lng} ${bom.lat})`; mudancas.localizacao_precisao = "exata"; fontes.push(origem); }
         }
         if (Object.keys(mudancas).length) {
           const { error } = await supabase.from("clientes").update(mudancas).eq("id", c.id);
@@ -128,12 +171,13 @@ export function EnriquecerEmLote() {
             <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-gradient-to-r from-brand-blue to-brand-teal transition-all" style={{ width: `${(feitos / fila.length) * 100}%` }} /></div>
           )}
           {feitos > 0 && <p className="mt-3 text-sm text-slate-600">Preenchidos: {total.cnpj} CNPJ · {total.site} sites · {total.email} e-mails · {total.telefone} telefones · {total.local} posições exatas</p>}
+          {avisoGeral && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 ring-1 ring-amber-200">{avisoGeral}</p>}
           {semChave && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 ring-1 ring-amber-200">A pesquisa na internet não está ativada (falta a chave FIRECRAWL_API_KEY na Vercel). Foi feito só o que não precisa dela: a posição exata pelo endereço.</p>}
         </div>
       )}
       {log.length > 0 && (
         <ul className="max-h-96 space-y-1 overflow-auto painel p-4 text-sm">
-          {log.map((l, i) => <li key={l.id + i} className={l.tom === "erro" ? "text-red-600" : "text-slate-700"}>{l.tom === "ok" ? "✔ " : "✖ "}{l.texto}</li>)}
+          {log.map((l, i) => <li key={l.id + i} className={l.tom === "erro" ? "text-red-600" : l.tom === "aviso" ? "text-amber-700" : "text-slate-700"}>{l.tom === "ok" ? "✔ " : l.tom === "aviso" ? "⚠ " : "✖ "}{l.texto}</li>)}
         </ul>
       )}
     </div>

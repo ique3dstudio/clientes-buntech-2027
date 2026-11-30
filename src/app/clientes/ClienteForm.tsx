@@ -167,6 +167,7 @@ export function ClienteForm({ clienteId, papel, vendedorId }: { clienteId?: stri
       if (r.status === 501) throw new Error("A busca na internet ainda não foi ativada neste app (falta configurar a chave FIRECRAWL_API_KEY na Vercel).");
       const j = await r.json();
       if (!r.ok) throw new Error("Não foi possível pesquisar agora. Tente de novo em instantes.");
+      if (j.aviso && !j.sites.length) throw new Error(`A pesquisa na internet falhou: ${j.aviso}`);
       if (!j.sites.length && !j.emails.length && !j.telefones.length) setAviso("A pesquisa não encontrou site ou contatos com confiança. Preencha manualmente.");
       setSugestoesWeb(j as Sugestoes);
     } catch (e) { setErro(e instanceof Error ? e.message : String(e)); }
