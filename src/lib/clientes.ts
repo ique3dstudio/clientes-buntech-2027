@@ -16,6 +16,7 @@ export type ClienteMapa = {
   lng: number | null;
   frentes: string[];
   ultima_compra: string | null;
+  trata_sementes?: "sim" | "nao" | null;
 };
 
 export const ROTULO_STATUS = { carteira: "Cliente (carteira)", prospect: "Prospect", perdido: "Perdido" } as const;

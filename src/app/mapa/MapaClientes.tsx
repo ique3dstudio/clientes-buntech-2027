@@ -20,7 +20,7 @@ type Ficha = {
   id: string;
   contatos: { nome: string | null; telefone: string | null }[];
   pedidos: { data: string; produto_nome: string | null; quantidade: number | null; unidade: string | null; valor_total: number | null }[];
-  cliente: { email: string | null; site: string | null; endereco: string | null; observacoes: string | null; equipamento: string | null } | null;
+  cliente: { email: string | null; site: string | null; endereco: string | null; observacoes: string | null; equipamento: string | null; trata_sementes: string | null; motivo_nao_atende: string | null } | null;
 };
 
 export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: boolean; selecionadoInicial?: string }) {
@@ -39,6 +39,9 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
   const [territorios, setTerritorios] = useState<Territorio[]>([]);
   const [mostrarTerritorios, setMostrarTerritorios] = useState(true);
   const [vendedorFiltro, setVendedorFiltro] = useState("");
+  // Clientes que não atendem a premissa (não tratam sementes): rastro discreto, sem poluir o mapa
+  const [mostrarDescartados, setMostrarDescartados] = useState(true);
+  const [destacarDescartados, setDestacarDescartados] = useState(false);
   const [fichaCarregada, setFicha] = useState<Ficha | null>(null);
   // "Buscar sementeiras na região": escolhe um ponto no mapa e abre o buscasementeiras
   const [escolhendoLocal, setEscolhendoLocal] = useState(false);
@@ -70,6 +73,7 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
     const t = normalizar(busca);
     return clientes.filter((c) => {
       if (c.lat == null || c.lng == null) return false;
+      if (c.trata_sementes === "nao") return false;
       if (!status[c.status]) return false;
       if (vendedorFiltro && c.vendedor_id !== vendedorFiltro) return false;
       const chaves = c.frentes.length ? c.frentes : ["nenhuma"];
@@ -78,6 +82,16 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
       return true;
     });
   }, [clientes, busca, frentes, status, vendedorFiltro]);
+
+  const descartados = useMemo(() => {
+    const t = normalizar(busca);
+    return clientes.filter((c) => {
+      if (c.trata_sementes !== "nao" || c.lat == null || c.lng == null) return false;
+      if (vendedorFiltro && c.vendedor_id !== vendedorFiltro) return false;
+      if (t && !normalizar(`${c.nome} ${c.cidade ?? ""} ${c.documento ?? ""} ${c.razao_social ?? ""}`).includes(t)) return false;
+      return true;
+    });
+  }, [clientes, busca, vendedorFiltro]);
 
   const semLocal = clientes.filter((c) => c.lat == null).length;
   const selecionado = clientes.find((c) => c.id === selecionadoId) ?? null;
@@ -114,6 +128,15 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
             paint: { "text-color": ["get", "cor"], "text-halo-color": "#ffffff", "text-halo-width": 2 } });
         }
         m.addSource("clientes", { type: "geojson", data: { type: "FeatureCollection", features: [] }, cluster: true, clusterRadius: 45, clusterMaxZoom: 11 });
+        // Descartados: fora do agrupamento e desenhados por baixo de tudo
+        m.addSource("descartados", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+        m.addLayer({ id: "descartados-pontos", type: "circle", source: "descartados", paint: {
+          "circle-color": "#94a3b8", "circle-opacity": 0.3,
+          "circle-radius": ["interpolate", ["linear"], ["zoom"], 5, 0, 7, 2, 10, 3.5, 13, 5],
+          "circle-stroke-width": 0,
+        } }, "territorios-fundo");
+        m.addLayer({ id: "descartados-sel", type: "circle", source: "descartados", filter: ["==", ["get", "id"], ""],
+          paint: { "circle-radius": 12, "circle-color": "rgba(0,0,0,0)", "circle-stroke-width": 3, "circle-stroke-color": "#0b8fd0" } });
         m.addLayer({ id: "grupos-halo", type: "circle", source: "clientes", filter: ["has", "point_count"], paint: {
           "circle-color": "#14a596", "circle-opacity": 0.18, "circle-radius": ["step", ["get", "point_count"], 26, 10, 31, 30, 38],
         } });
@@ -142,7 +165,13 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
           m.easeTo({ center: (f.geometry as unknown as { coordinates: [number, number] }).coordinates, zoom });
         });
         m.on("click", "pontos", (e) => { if (escolhendoRef.current) return; const id = e.features?.[0]?.properties?.id as string | undefined; if (id) setSelecionadoId(id); });
-        for (const l of ["grupos", "pontos"]) {
+        m.on("click", "descartados-pontos", (e) => {
+          if (escolhendoRef.current) return;
+          // não rouba o clique de um ponto normal vizinho
+          if (m.queryRenderedFeatures(e.point, { layers: ["pontos", "grupos"] }).length) return;
+          const id = e.features?.[0]?.properties?.id as string | undefined; if (id) setSelecionadoId(id);
+        });
+        for (const l of ["grupos", "pontos", "descartados-pontos"]) {
           m.on("mouseenter", l, () => (m.getCanvas().style.cursor = "pointer"));
           m.on("mouseleave", l, () => (m.getCanvas().style.cursor = ""));
         }
@@ -168,6 +197,28 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
       })),
     });
   }, [mapaPronto, visiveis]);
+
+  // 3a) descartados no mapa (rastro discreto; mais forte ao destacar ou ao buscar)
+  useEffect(() => {
+    const m = mapaPronto;
+    if (!m) return;
+    const src = m.getSource("descartados") as GeoJSONSource | undefined;
+    src?.setData({
+      type: "FeatureCollection",
+      features: mostrarDescartados ? descartados.map((c) => ({
+        type: "Feature" as const,
+        geometry: { type: "Point" as const, coordinates: [c.lng!, c.lat!] },
+        properties: { id: c.id, nome: c.nome },
+      })) : [],
+    });
+    if (m.getLayer("descartados-pontos")) {
+      const forte = destacarDescartados || busca.trim() !== "";
+      m.setPaintProperty("descartados-pontos", "circle-opacity", forte ? 0.85 : 0.3);
+      m.setPaintProperty("descartados-pontos", "circle-radius", forte
+        ? ["interpolate", ["linear"], ["zoom"], 4, 2, 7, 3.5, 10, 5, 13, 7]
+        : ["interpolate", ["linear"], ["zoom"], 5, 0, 7, 2, 10, 3.5, 13, 5]);
+    }
+  }, [mapaPronto, descartados, mostrarDescartados, destacarDescartados, busca]);
 
   // 3b) territórios no mapa
   useEffect(() => {
@@ -235,6 +286,7 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
     const m = mapaPronto;
     if (m?.getLayer("pontos-sel")) m.setFilter("pontos-sel", ["==", ["get", "id"], selecionadoId ?? ""]);
     if (m?.getLayer("pontos-sel-halo")) m.setFilter("pontos-sel-halo", ["==", ["get", "id"], selecionadoId ?? ""]);
+    if (m?.getLayer("descartados-sel")) m.setFilter("descartados-sel", ["==", ["get", "id"], selecionadoId ?? ""]);
     if (!selecionadoId) return;
     const c = clientes.find((x) => x.id === selecionadoId);
     if (c?.lat != null && c.lng != null && m) m.easeTo({ center: [c.lng, c.lat], zoom: Math.max(m.getZoom(), 9) });
@@ -243,7 +295,7 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
     Promise.all([
       supabase.from("contatos").select("nome, telefone").eq("cliente_id", selecionadoId),
       supabase.from("pedidos").select("data, produto_nome, quantidade, unidade, valor_total").eq("cliente_id", selecionadoId).order("data", { ascending: false }).limit(5),
-      supabase.from("clientes").select("email, site, endereco, observacoes, equipamento").eq("id", selecionadoId).single(),
+      supabase.from("clientes").select("email, site, endereco, observacoes, equipamento, trata_sementes, motivo_nao_atende").eq("id", selecionadoId).single(),
     ]).then(([ct, pd, cl]) => {
       if (vivo) setFicha({ id: selecionadoId, contatos: ct.data ?? [], pedidos: pd.data ?? [], cliente: cl.data });
     });
@@ -322,6 +374,18 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
               </label>
             ))}
           </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <label className={chip(mostrarDescartados)}>
+              <input type="checkbox" className="sr-only" checked={mostrarDescartados} onChange={(e) => setMostrarDescartados(e.target.checked)} />
+              <span className="size-2 rounded-full bg-slate-400/60" />Descartados
+            </label>
+            {mostrarDescartados && (
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
+                <input type="checkbox" className="size-3.5 accent-brand-blue" checked={destacarDescartados} onChange={(e) => setDestacarDescartados(e.target.checked)} />
+                Destacar
+              </label>
+            )}
+          </div>
           <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
             <label className="flex cursor-pointer items-center gap-2 text-slate-700">
               <input type="checkbox" className="size-4 accent-brand-blue" checked={mostrarTerritorios} onChange={(e) => setMostrarTerritorios(e.target.checked)} />
@@ -339,7 +403,7 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
           )}
           </div>
           <p className="mt-3 text-xs text-slate-500">
-            <span className="font-semibold tabular-nums text-slate-700">{visiveis.length}</span> no mapa{semLocal > 0 && <> · {semLocal} sem localização</>}
+            <span className="font-semibold tabular-nums text-slate-700">{visiveis.length}</span> no mapa{mostrarDescartados && descartados.length > 0 && <> · + {descartados.length} descartados</>}{semLocal > 0 && <> · {semLocal} sem localização</>}
           </p>
           <div className="mt-3 border-t border-slate-200 pt-3">
             {!escolhendoLocal && !local && (
@@ -403,6 +467,7 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
           <div className="px-4 pb-4">
             <p className="font-semibold text-slate-700">Cor = frente · Borda = situação</p>
             <p className="mt-1 text-slate-500">Ponto claro = localizado só pela cidade</p>
+            <p className="mt-1 flex items-center gap-2 text-slate-500"><span className="inline-block size-2 rounded-full bg-slate-400/60" />Ponto cinza pequeno = descartado (não atende)</p>
             {territorios.length > 0 && (
               <ul className="mt-2 space-y-1">
                 {territorios.map((t) => (
@@ -448,6 +513,11 @@ export function MapaClientes({ podeEditar, selecionadoInicial }: { podeEditar: b
           </div>
           {selecionado.alerta_financeiro && (
             <p className="mt-3 flex items-start gap-2 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800 ring-1 ring-amber-200"><Warning size={18} className="mt-0.5 shrink-0" />{selecionado.alerta_financeiro}</p>
+          )}
+          {selecionado.trata_sementes === "nao" && (
+            <p className="mt-3 rounded-xl bg-slate-100 px-3 py-2 text-sm text-slate-700 ring-1 ring-slate-200">
+              <span className="font-semibold">Não atende a premissa.</span>{ficha?.cliente?.motivo_nao_atende ? ` ${ficha.cliente.motivo_nao_atende}` : ""}
+            </p>
           )}
           <dl className="mt-4 space-y-2 text-sm">
             {selecionado.razao_social && <Linha t="Razão social" v={selecionado.razao_social} />}

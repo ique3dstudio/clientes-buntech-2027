@@ -240,7 +240,7 @@ async function Ficha({ params }: { params: PageProps<"/clientes/[id]">["params"]
                 <Linha t="Telefone" v={c.telefone} />
                 <Linha t="Endereço da unidade" v={c.endereco} />
                 <Linha t="CEP" v={c.cep} />
-                <Linha t="Trata sementes?" v={c.trata_sementes === "sim" ? "Sim" : c.trata_sementes === "nao" ? "Não" : null} />
+                <Linha t="Trata sementes?" v={c.trata_sementes === "sim" ? "Sim" : c.trata_sementes === "nao" ? `Não — não atende a premissa${c.motivo_nao_atende ? `: ${c.motivo_nao_atende}` : ""}` : null} />
                 <Linha t="Equipamento" v={c.equipamento} />
                 <Linha t="Condição de pagamento" v={c.condicao_pagamento} />
                 <Linha t="Origem" v={c.origem} />
