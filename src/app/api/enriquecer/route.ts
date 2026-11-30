@@ -16,6 +16,10 @@ type Corpo = { nome?: string; razao_social?: string; cidade?: string; uf?: strin
 type Receita = { numero: string; razao_social: string | null; nome_fantasia: string | null; municipio: string | null; uf: string | null; situacao: string | null; telefone: string | null; email: string | null };
 type Cnpj = Receita & { confianca: number };
 
+class ErroFirecrawl extends Error {
+  constructor(mensagem: string, public status: number, public espera: number) { super(mensagem); }
+}
+
 async function consultarReceita(numero: string): Promise<Receita | null> {
   for (let tentativa = 0; tentativa < 2; tentativa++) {
     try {
@@ -62,7 +66,8 @@ export async function POST(req: NextRequest) {
     if (!rb.ok) {
       const detalhe = (await rb.text().catch(() => "")).slice(0, 200);
       console.error("[enriquecer] Firecrawl search", rb.status, detalhe);
-      throw new Error(`Firecrawl respondeu ${rb.status}${rb.status === 402 ? " (sem créditos)" : rb.status === 401 ? " (chave inválida)" : rb.status === 429 ? " (limite de uso)" : ""}`);
+      const espera = Number(rb.headers.get("retry-after")) || Math.max(0, Number(rb.headers.get("x-ratelimit-reset")) - Math.floor(Date.now() / 1000)) || 0;
+      throw new ErroFirecrawl(`Firecrawl respondeu ${rb.status}${rb.status === 402 ? " (sem créditos)" : rb.status === 401 ? " (chave inválida)" : rb.status === 429 ? " (limite de uso)" : ""}`, rb.status, espera);
     }
     const jb = (await rb.json()) as { data?: { web?: ResultadoBusca[] } | ResultadoBusca[] };
     return Array.isArray(jb.data) ? jb.data : (jb.data?.web ?? []);
@@ -110,6 +115,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(resposta);
   } catch (e) {
     // devolve o que já deu certo (ex.: cadastro da Receita) e o motivo da falha da pesquisa
+    if (e instanceof ErroFirecrawl) return NextResponse.json({ ...resposta, aviso: e.message, codigo: e.status, espera: e.espera });
     return NextResponse.json({ ...resposta, aviso: e instanceof Error ? e.message : "A pesquisa na internet falhou." });
   }
 }
