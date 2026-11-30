@@ -120,7 +120,7 @@ export function EnriquecerEmLote() {
               if (!c.email && j.receita.email) { mudancas.email = String(j.receita.email).toLowerCase(); fontes.push("e-mail do cadastro da Receita"); }
               if (!c.telefone && j.receita.telefone) { mudancas.telefone = formatarTelefone(j.receita.telefone); fontes.push("telefone do cadastro da Receita"); }
             }
-            if (!c.site && j.sites?.[0]) { mudancas.site = j.sites[0].url; fontes.push("site"); }
+            if (!c.site && j.sites?.[0]) { mudancas.site = j.sites[0].url; fontes.push(j.provedor ? `site (pesquisa: ${j.provedor})` : "site"); }
             if (!c.email && !mudancas.email && j.emails?.[0]) { mudancas.email = j.emails[0]; fontes.push("e-mail"); }
             if (!c.telefone && !mudancas.telefone && j.telefones?.[0]) { mudancas.telefone = formatarTelefone(j.telefones[0]); fontes.push("telefone"); }
             if (!c.documento && j.cnpj && j.cnpj.confianca >= CONFIANCA_MINIMA_CNPJ) {

@@ -2,23 +2,20 @@ import { NextResponse, type NextRequest } from "next/server";
 import { podeEscrever, type Papel } from "@/lib/papeis";
 import { createClient } from "@/lib/supabase/server";
 import { normalizar } from "@/lib/texto";
-import { escolherSites, extrairCnpjs, extrairEmails, extrairTelefones, similaridade, type ResultadoBusca } from "@/lib/enriquecimento";
+import { escolherSites, extrairCnpjs, extrairEmails, extrairTelefones, similaridade } from "@/lib/enriquecimento";
+import { buscarNaInternet, ErroProvedor, provedoresAtivos } from "@/lib/provedores-busca";
 
 /**
  * Completa dados de um cliente:
- *  1) se já tem CNPJ: cadastro da Receita (BrasilAPI) → razão social, e-mail e telefone (não precisa de chave);
- *  2) pesquisa na internet (Firecrawl) por site, e-mails, telefones e CNPJ — se houver FIRECRAWL_API_KEY.
+ *  1) se já tem CNPJ: cadastro da Receita (BrasilAPI) → razão social, e-mail e telefone (grátis, sem chave);
+ *  2) pesquisa na internet por site, e-mails, telefones e CNPJ, em vários serviços em fila (Firecrawl, Tavily, Serper,
+ *     Exa, Brave): quando os créditos de um acabam, passa sozinho para o próximo que tiver chave na Vercel.
  * O CNPJ só é devolvido se a Receita Federal confirmar um cadastro parecido (nome + UF/cidade).
- * Tudo volta como SUGESTÃO; quem grava é a tela de enriquecimento. Falhas da pesquisa na internet voltam em `aviso`
- * (antes eram engolidas e o lote parecia rodar sem achar nada).
+ * Tudo volta como SUGESTÃO; quem grava é a tela de enriquecimento. Falhas voltam em `aviso`/`codigo`.
  */
 type Corpo = { nome?: string; razao_social?: string; cidade?: string; uf?: string; documento?: string; pular_web?: boolean };
 type Receita = { numero: string; razao_social: string | null; nome_fantasia: string | null; municipio: string | null; uf: string | null; situacao: string | null; telefone: string | null; email: string | null };
 type Cnpj = Receita & { confianca: number };
-
-class ErroFirecrawl extends Error {
-  constructor(mensagem: string, public status: number, public espera: number) { super(mensagem); }
-}
 
 async function consultarReceita(numero: string): Promise<Receita | null> {
   for (let tentativa = 0; tentativa < 2; tentativa++) {
@@ -34,6 +31,35 @@ async function consultarReceita(numero: string): Promise<Receita | null> {
     } catch { /* tenta de novo */ }
   }
   return null;
+}
+
+/** Texto de uma página: busca direta (grátis); se não der, leitor Jina (grátis); por último o Firecrawl, se houver chave. */
+async function lerPagina(url: string): Promise<string> {
+  const limpar = (html: string) => {
+    const mailto = [...html.matchAll(/mailto:([^"'?\s>]+)/gi)].map((m) => m[1]).join(" ");
+    const tel = [...html.matchAll(/tel:([^"'\s>]+)/gi)].map((m) => m[1]).join(" ");
+    const texto = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ");
+    return `${texto} ${mailto} ${tel}`;
+  };
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(12000), redirect: "follow", headers: { "User-Agent": "Mozilla/5.0 (compatible; BuntechBot/1.0)", "Accept-Language": "pt-BR" } });
+    if (r.ok) { const t = limpar((await r.text()).slice(0, 600000)); if (t.trim().length > 200) return t; }
+  } catch { /* próximo método */ }
+  try {
+    const r = await fetch(`https://r.jina.ai/${url}`, { signal: AbortSignal.timeout(20000) });
+    if (r.ok) { const t = await r.text(); if (t.trim().length > 200) return t; }
+  } catch { /* próximo método */ }
+  const chave = process.env.FIRECRAWL_API_KEY;
+  if (chave) {
+    try {
+      const rs = await fetch("https://api.firecrawl.dev/v2/scrape", {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${chave}` }, signal: AbortSignal.timeout(25000),
+        body: JSON.stringify({ url, formats: ["markdown"], onlyMainContent: false }),
+      });
+      if (rs.ok) return ((await rs.json()) as { data?: { markdown?: string } }).data?.markdown ?? "";
+    } catch { /* página opcional */ }
+  }
+  return "";
 }
 
 export async function POST(req: NextRequest) {
@@ -52,47 +78,29 @@ export async function POST(req: NextRequest) {
   let receita: Receita | null = null;
   if (documento.length === 14) receita = await consultarReceita(documento);
 
-  const resposta = { sites: [] as { url: string; titulo: string; pontos: number }[], emails: [] as string[], telefones: [] as string[], cnpj: null as Cnpj | null, receita, aviso: null as string | null };
-
-  const chave = process.env.FIRECRAWL_API_KEY;
-  if (corpo.pular_web) return NextResponse.json(resposta);
-  if (!chave) return NextResponse.json({ ...resposta, aviso: "Chave FIRECRAWL_API_KEY ausente: só o cadastro da Receita foi consultado." });
-
-  const cab = { "Content-Type": "application/json", Authorization: `Bearer ${chave}` };
-  const buscar = async (query: string): Promise<ResultadoBusca[]> => {
-    const rb = await fetch("https://api.firecrawl.dev/v2/search", {
-      method: "POST", headers: cab, body: JSON.stringify({ query, limit: 8, country: "BR" }), signal: AbortSignal.timeout(25000),
-    });
-    if (!rb.ok) {
-      const detalhe = (await rb.text().catch(() => "")).slice(0, 200);
-      console.error("[enriquecer] Firecrawl search", rb.status, detalhe);
-      const espera = Number(rb.headers.get("retry-after")) || Math.max(0, Number(rb.headers.get("x-ratelimit-reset")) - Math.floor(Date.now() / 1000)) || 0;
-      throw new ErroFirecrawl(`Firecrawl respondeu ${rb.status}${rb.status === 402 ? " (sem créditos)" : rb.status === 401 ? " (chave inválida)" : rb.status === 429 ? " (limite de uso)" : ""}`, rb.status, espera);
-    }
-    const jb = (await rb.json()) as { data?: { web?: ResultadoBusca[] } | ResultadoBusca[] };
-    return Array.isArray(jb.data) ? jb.data : (jb.data?.web ?? []);
+  const resposta = {
+    sites: [] as { url: string; titulo: string; pontos: number }[], emails: [] as string[], telefones: [] as string[],
+    cnpj: null as Cnpj | null, receita, aviso: null as string | null, provedor: null as string | null,
   };
+
+  if (corpo.pular_web) return NextResponse.json(resposta);
+  if (!provedoresAtivos().length) return NextResponse.json({ ...resposta, aviso: "Nenhuma chave de pesquisa configurada: só o cadastro da Receita foi consultado.", codigo: 501 });
 
   try {
     const base = [nome || razao, corpo.cidade, corpo.uf].filter(Boolean).join(" ");
-    const lista = await buscar(`${base} sementes`);
-    const sites = escolherSites(lista, [nome, razao]);
+    const busca = await buscarNaInternet(`${base} sementes`);
+    resposta.provedor = busca.provedor;
+    const sites = escolherSites(busca.resultados, [nome, razao]);
     resposta.sites = sites;
 
     const emails = new Set<string>();
     const telefones = new Set<string>();
     if (sites[0]) {
       for (const caminho of ["", "/contato"]) {
-        try {
-          const rs = await fetch("https://api.firecrawl.dev/v2/scrape", {
-            method: "POST", headers: cab, signal: AbortSignal.timeout(25000),
-            body: JSON.stringify({ url: sites[0].url + caminho, formats: ["markdown"], onlyMainContent: false }),
-          });
-          if (!rs.ok) continue;
-          const md = ((await rs.json()) as { data?: { markdown?: string } }).data?.markdown ?? "";
-          extrairEmails(md).forEach((e) => emails.add(e));
-          extrairTelefones(md).forEach((t) => telefones.add(t));
-        } catch { /* página opcional */ }
+        const texto = await lerPagina(sites[0].url + caminho);
+        extrairEmails(texto).forEach((e) => emails.add(e));
+        extrairTelefones(texto).forEach((t) => telefones.add(t));
+        if (emails.size && telefones.size) break;
       }
     }
     resposta.emails = [...emails].slice(0, 6);
@@ -100,7 +108,7 @@ export async function POST(req: NextRequest) {
 
     // CNPJ: procura em páginas de cadastro e confirma na Receita (só se o cliente ainda não tem)
     if (!documento) {
-      const achados = await buscar(`${razao || nome} ${corpo.cidade ?? ""} ${corpo.uf ?? ""} CNPJ`);
+      const achados = (await buscarNaInternet(`${razao || nome} ${corpo.cidade ?? ""} ${corpo.uf ?? ""} CNPJ`)).resultados;
       const candidatos = [...new Set(achados.flatMap((a) => extrairCnpjs(`${a.title ?? ""} ${a.description ?? ""} ${a.url}`)))].slice(0, 4);
       let cnpj: Cnpj | null = null;
       for (const numero of candidatos) {
@@ -115,7 +123,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(resposta);
   } catch (e) {
     // devolve o que já deu certo (ex.: cadastro da Receita) e o motivo da falha da pesquisa
-    if (e instanceof ErroFirecrawl) return NextResponse.json({ ...resposta, aviso: e.message, codigo: e.status, espera: e.espera });
+    if (e instanceof ErroProvedor) {
+      const codigo = e.tipo === "limite" ? 429 : e.tipo === "falha" ? 502 : e.status === 501 ? 501 : e.status === 401 ? 401 : 402;
+      return NextResponse.json({ ...resposta, aviso: e.message, codigo, espera: e.espera });
+    }
     return NextResponse.json({ ...resposta, aviso: e instanceof Error ? e.message : "A pesquisa na internet falhou." });
   }
 }
